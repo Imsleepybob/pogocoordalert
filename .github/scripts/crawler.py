@@ -11,6 +11,12 @@ import requests
 
 API_BASE = "https://coordinates-api.pokemongopro.com"
 SITE_BASE = "https://Imsleepybob.github.io/pogocoordalert"
+
+# API 재시도 설정: 일시적인 타임아웃/연결 오류/5xx 응답은 짧은 백오프로 다시 시도한다.
+# 3회 모두 실패할 때만 예외를 올려 런을 실패시킨다(최악 소요: 20초*3 + 3초 + 6초 = 약 69초).
+REQUEST_TIMEOUT_SECONDS = 20
+MAX_ATTEMPTS = 3
+RETRY_BACKOFF_SECONDS = (3, 6)
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FILTERS_PATH = REPO_ROOT / "filters.json"
 NOTIFIED_PATH = REPO_ROOT / "notified.json"
@@ -40,13 +46,43 @@ def strip_internal_fields(filter_condition):
     return {k: v for k, v in filter_condition.items() if not k.startswith("_")}
 
 
+def log(message):
+    print(message, flush=True)
+
+
+def post_with_retry(url, headers, payload):
+    """일시적 오류(타임아웃, 연결 오류, 5xx)에 한해 최대 MAX_ATTEMPTS회까지 재시도한다.
+
+    4xx 응답은 재시도하지 않고 그대로 돌려준다(401은 호출부에서 처리).
+    """
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            response = requests.post(url, headers=headers, json=payload, timeout=REQUEST_TIMEOUT_SECONDS)
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as error:
+            failure = error
+        else:
+            if response.status_code < 500:
+                return response
+            failure = requests.exceptions.HTTPError(
+                f"{response.status_code} {response.reason} 응답", response=response
+            )
+
+        if attempt == MAX_ATTEMPTS:
+            log(f"[retry] {attempt}/{MAX_ATTEMPTS}회 실패, 재시도 한도 초과: {failure!r}")
+            raise failure
+
+        delay = RETRY_BACKOFF_SECONDS[min(attempt - 1, len(RETRY_BACKOFF_SECONDS) - 1)]
+        log(f"[retry] {attempt}/{MAX_ATTEMPTS}회 실패({failure!r}), {delay}초 후 재시도")
+        time.sleep(delay)
+
+
 def search(filter_condition):
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {JWT_TOKEN}",
     }
     payload = strip_internal_fields(filter_condition)
-    response = requests.post(f"{API_BASE}/search", headers=headers, json=payload, timeout=20)
+    response = post_with_retry(f"{API_BASE}/search", headers, payload)
     if response.status_code == 401:
         raise PermissionError("JWT 토큰이 만료되었거나 유효하지 않습니다.")
     response.raise_for_status()
